@@ -1,11 +1,12 @@
-# Kaiser AI v3.0 — Technical Architecture Guide
+# Kaiser AI v3.1 — Technical Architecture Guide
 
 ## 1. Design Principles
 
-1. **Zero Mandatory Dependencies**: Every core subsystem (`llm`, `memory`, `tools`, `agents`, `core`, `cli`) runs on Python 3.10+ standard library so Termux users can launch immediately with minimal RAM and install time.
-2. **Coordinate Quality Over Agent Count**: Simple greetings and quick Q&A bypass planning overhead via `RequestAnalyzer` fast-path. Multi-agent DAGs engage only when tasks span multiple domains or explicit multi-step workflows.
-3. **Least Privilege & Defense in Depth**: Every specialist receives only the tools required for its role. Tool execution validates schemas, enforces timeouts, scrubs API keys from subprocess environments, blocks SSRF/unsafe shell commands, and requires confirmation for destructive operations.
-4. **Decoupled Core & Event-Driven UI**: Core logic never imports terminal UI code. All progress, tool calls, agent transitions, and stream chunks flow through `EventBus`.
+1. **Zero Mandatory Dependencies**: Every core subsystem (`llm`, `memory`, `tools`, `agents`, `core`, `mcp`, `eval`, `cli`) runs on Python 3.10+ standard library so Termux users can launch immediately with minimal RAM and install time.
+2. **Coordinate Quality Over Agent Count**: Simple greetings and quick Q&A bypass planning overhead via `RequestAnalyzer` fast-path. Multi-agent DAGs and the `ReviewCoordinator` engage selectively for complex multi-domain workflows.
+3. **Least Privilege & Defense in Depth**: Every specialist receives only the tools required for its role. Tool execution validates schemas, enforces timeouts, locks shared file paths, scrubs API keys from subprocess environments, blocks SSRF (including redirect hops) and unsafe shell commands, wraps external outputs as `<untrusted_tool_output>`, and requires confirmation for destructive or external MCP operations.
+4. **Side-Effect Safety & Resumability**: Retries and task resumes never blindly re-run non-idempotent side-effect tools (`write_file`, `run_shell`, `start_server`, MCP calls, etc.).
+5. **Decoupled Core & Event-Driven UI**: Core logic never imports terminal UI code. All progress, tool calls, agent transitions, and stream chunks flow through `EventBus`.
 
 ## 2. Multi-Agent Execution Sequence
 

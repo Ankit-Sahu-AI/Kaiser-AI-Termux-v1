@@ -29,9 +29,10 @@ def run_diagnostics(orchestrator: MasterOrchestrator) -> str:
         f"Env File      : {cfg.env_file.name} ({env_mode})",
         f"Access Policy : {'FULL PHONE + TERMUX' if cfg.allow_full_phone_access else 'SAFE WORKSPACE ONLY'}",
         f"Agents / Tools: {len(orchestrator.agents.names())} specialists / {len(orchestrator.tools.names())} tools",
-        f"Memory DB     : {mem_stats['memories']} memories | {mem_stats['knowledge_chunks']} KB chunks | {mem_stats['session_messages']} session msgs | {mem_stats['executions']} runs",
+        f"Memory DB     : {mem_stats['memories']} memories | {mem_stats['knowledge_chunks']} KB chunks | {mem_stats['session_messages']} session msgs | {mem_stats['executions']} runs | {mem_stats.get('managed_tasks', 0)} tasks",
         f"LLM Cache     : {cache_stats['entries']} entries (hits={cache_stats['hits']}, misses={cache_stats['misses']}, ttl={cache_stats['ttl_seconds']}s)",
         f"Cooldowns     : {len(orchestrator.llm.cooldowns)} model(s) | {len(orchestrator.llm.provider_cooldowns)} provider(s)",
+        f"Safety        : Review={'on' if orchestrator.enable_review else 'off'} | UntrustedWrap=on | RedirectSSRF=on | FileLocks=on | MCP=opt-in",
     ]
     return "\n".join(lines)
 

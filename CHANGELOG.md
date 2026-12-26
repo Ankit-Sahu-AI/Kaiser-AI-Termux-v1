@@ -2,6 +2,29 @@
 
 All notable changes to Kaiser AI are documented in this file.
 
+## [3.1.0] — 2026-12-26
+
+### Added — Intelligence, Reliability & Autonomy Upgrade
+- **Structured Collaboration & Review Protocol** (`kaiser/core/review.py`): `ReviewCoordinator` runs deterministic `quick_audit()` + optional `llm_review()` with a bounded 1-round revision loop for complex tasks (never auto-revising side-effecting tasks).
+- **Persistent Resumable Task Manager** (`kaiser/core/task_manager.py`): SQLite-backed `managed_tasks` and `managed_subtasks` tables with progress tracking, cancellation, opt-in background execution, and safe resume that skips already-completed subtasks and blocks auto-resume on failed side-effect subtasks. CLI commands: `/task create|list|run|resume|cancel|status`.
+- **Optional MCP Client & Bridge** (`kaiser/mcp/`): Pure-stdlib JSON-RPC 2.0 `StdioMCPClient` and SSRF-validated `HttpMCPClient`, plus `MCPToolBridge` enforcing `permission="mcp_external"`, `untrusted_output=True`, `side_effect=True`, and confirmation by default (opt-in via `mcp_servers.json`).
+- **Intelligent Memory v3.1** (`kaiser/memory/`): Pluggable `EmbeddingProvider` interface (`OpenAICompatEmbeddingProvider` + `VectorIndex`), hybrid TF-IDF + vector + keyword + importance retrieval, metadata filtering (`section`, `tag`, `min_importance`), `expires_at` TTL expiration & `purge_expired()`, knowledge chunk deduplication, SQLite indexes + `PRAGMA synchronous=NORMAL`, and retrieval evaluator (`Hit@K`, `Precision@K`, `MRR`).
+- **Benchmark & Resource Profiler** (`kaiser/eval/benchmark.py`): 10-category offline evaluation suite comparing multi-agent vs single-agent execution plus real startup, heap (`tracemalloc`), SQLite, and TF-IDF profiling (`python -m kaiser --eval`, `/eval`).
+- **Reports**: `V3_1_UPGRADE_REPORT.md`, `AGENT_EVALUATION.md`, `SECURITY_REVIEW.md`, `PERFORMANCE_REPORT.md`.
+
+### Fixed & Hardened
+- **Side-effect-safe retries**: Tracked executed side effects in `AgentResult.metadata["side_effects"]`; `MasterOrchestrator` skips auto-retry if non-idempotent tools already ran.
+- **DAG failure propagation**: Dependent subtasks now become `TaskStatus.SKIPPED` when a hard prerequisite fails or is cancelled.
+- **Non-blocking cancellation**: `ThreadPoolExecutor` uses `shutdown(wait=not cancel_token.is_cancelled, cancel_futures=True)`.
+- **Concurrent file safety**: Added per-path `GLOBAL_FILE_LOCKS` (`RLock`) and thread-unique atomic writes in `file_tools.py`.
+- **Prompt-injection & memory-poisoning defenses**: Added `wrap_untrusted_content()` with closing-tag neutralization across web/MCP tools, explicit untrusted-data prompt policy in `BaseAgent`, and `is_memory_poisoning_attempt()` blocking poisoned rules.
+- **Redirect & RFC1918 SSRF guards**: Added `_SafeRedirectHandler` re-validating every redirect hop and blocking private IPs on external `web_fetch`.
+- **Shell hardening**: Blocked `shutil.rmtree('/')` and gated `eval` and `authorized_keys` overwrites.
+- **Routing fix**: `RequestAnalyzer` no longer suppresses `reasoning` when `reasoning` strictly outscores an incidental single-keyword domain match (raised benchmark routing accuracy from 0.9 to 1.0).
+
+### Preserved
+- Git checkpoint branch `checkpoint/v3.0` and tag `v3.0-baseline` (`1d672dc`).
+
 ## [3.0.0] — 2026-12-26
 
 ### Added — Multi-Agent Intelligence Transformation

@@ -155,9 +155,9 @@ class RequestAnalyzer:
             scores.keys(),
             key=lambda d: (-scores[d], _PRIORITY_ORDER.index(d) if d in _PRIORITY_ORDER else 99),
         )
-        # Drop generic `reasoning` from multi-agent candidate list when stronger concrete domains match.
+        # Drop generic `reasoning` only when a concrete domain matches as strongly or stronger.
         concrete = [d for d in ranked if d != "reasoning"]
-        if concrete:
+        if concrete and (scores.get("reasoning", 0) <= scores.get(concrete[0], 0)):
             primary = concrete[0]
             candidates = concrete[:3]
         else:

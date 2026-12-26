@@ -1,4 +1,4 @@
-"""Security guards for paths, shell commands, URLs (SSRF), and static code/secret scanning."""
+"""Security guards for paths, shell commands, URLs (SSRF + RFC1918), file locks, and static scanning."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import ast
 import ipaddress
 import re
 import socket
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -28,7 +29,8 @@ _BLOCKED_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw_disk_wipe", re.compile(r"\bmkfs(\.[a-z0-9]+)?\b", re.IGNORECASE)),
     ("dd_raw_write", re.compile(r"\bdd\b.*\bof=/dev/", re.IGNORECASE)),
     ("redirect_block_dev", re.compile(r">\s*/dev/(sd[a-z]|mmcblk|nvme|loop)", re.IGNORECASE)),
-    ("wipe_root", re.compile(r"\brm\b\s+.*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive).*\s+(/|\*$|/\*|\$HOME/?\*?|~/?\*?|/sdcard/?\*?|/storage/emulated/0/?\*?)(?:\s|;|$|&|\|)")),
+    ("wipe_root", re.compile(r"\brm\b\s+.*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive).*\s+(/|\*$|/\*|\$HOME/?\*?|~/?\*?|/sdcard/?\*?|/storage/emulated/0/?\*?)(?:\s|;|$|&|\||\)|`)")),
+    ("python_rmtree_root", re.compile(r"shutil\.rmtree\s*\(\s*['\"](/|~|/sdcard|/storage/emulated/0)['\"]", re.IGNORECASE)),
     ("power_control", re.compile(r"\b(shutdown|reboot|poweroff|halt)\b", re.IGNORECASE)),
 )
 
@@ -37,13 +39,15 @@ _DESTRUCTIVE_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("recursive_rm", re.compile(r"\brm\b\s+.*(-[a-zA-Z]*r|--recursive)", re.IGNORECASE)),
     ("curl_pipe_shell", re.compile(r"\b(curl|wget)\b.*\|\s*(sh|bash|zsh|python3?)\b", re.IGNORECASE)),
     ("chmod_777", re.compile(r"\bchmod\b.*(-R|--recursive).*777", re.IGNORECASE)),
-    ("privilege_escalation", re.compile(r"(?:^|[;&|]\s*)(sudo|su)\b")),
+    ("privilege_escalation", re.compile(r"(?:^|[;&|(`]\s*)(sudo|su)\b")),
     ("git_force_push", re.compile(r"\bgit\s+push\b.*(--force|-f)\b", re.IGNORECASE)),
     ("git_hard_reset", re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE)),
     ("git_clean_force", re.compile(r"\bgit\s+clean\b.*-[a-zA-Z]*f", re.IGNORECASE)),
     ("kill_all", re.compile(r"\b(killall|pkill\s+-9)\b", re.IGNORECASE)),
     ("pkg_remove", re.compile(r"\b(pkg|apt|apt-get)\s+(remove|purge|uninstall)\b", re.IGNORECASE)),
     ("dd_command", re.compile(r"\bdd\b\s+if=", re.IGNORECASE)),
+    ("shell_eval", re.compile(r"(?:^|[;&|]\s*)eval\s+", re.IGNORECASE)),
+    ("overwrite_ssh_keys", re.compile(r">\s*~?/?\.?ssh/authorized_keys", re.IGNORECASE)),
 )
 
 _METADATA_HOSTS: frozenset[str] = frozenset(
@@ -62,7 +66,29 @@ _CODE_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 )
 
-_CRITICAL_FILENAMES: frozenset[str] = frozenset({".env", "id_rsa", "id_ed25519", "authorized_keys"})
+_CRITICAL_FILENAMES: frozenset[str] = frozenset(
+    {".env", "id_rsa", "id_ed25519", "authorized_keys", "mcp_servers.json", "config"}
+)
+
+
+class FileLockManager:
+    """Per-path reentrant lock manager preventing concurrent write races across parallel agents."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+
+    def lock_for(self, path: Path) -> threading.RLock:
+        key = str(path.resolve())
+        with self._guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._locks[key] = lock
+            return lock
+
+
+GLOBAL_FILE_LOCKS = FileLockManager()
 
 
 def classify_shell_command(command: str) -> tuple[str, str]:
@@ -86,6 +112,8 @@ def resolve_safe_path(
 ) -> Path:
     """Resolve path with strict workspace confinement in safe mode & segment-safe system blocking."""
     cleaned = (raw_path or ".").strip()
+    if "\x00" in cleaned:
+        raise PermissionError("Null byte detected in path.")
     workspace_root = config.workspace_dir.resolve()
 
     if not config.allow_full_phone_access:
@@ -107,11 +135,28 @@ def resolve_safe_path(
 
 
 def is_critical_file(path: Path) -> bool:
-    return path.name in _CRITICAL_FILENAMES
+    if path.name in _CRITICAL_FILENAMES:
+        return True
+    parts = set(path.parts)
+    if ".git" in parts and (path.name == "config" or "hooks" in parts):
+        return True
+    if ".ssh" in parts:
+        return True
+    return False
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_loopback: bool) -> bool:
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+        return True
+    if ip_obj.is_loopback:
+        return not allow_loopback
+    if ip_obj.is_private and not allow_loopback:
+        return True
+    return False
 
 
 def validate_url(url: str, allow_loopback: bool = False) -> tuple[bool, str]:
-    """Validate URL scheme and block SSRF targets (cloud metadata, link-local, etc.)."""
+    """Validate URL scheme and block SSRF targets (cloud metadata, link-local, RFC1918 private IPs)."""
     target = (url or "").strip()
     try:
         parsed = urlparse(target)
@@ -120,6 +165,9 @@ def validate_url(url: str, allow_loopback: bool = False) -> tuple[bool, str]:
 
     if parsed.scheme not in ("http", "https"):
         return False, "URL must start with http:// or https://"
+    if parsed.username or parsed.password:
+        return False, "Credentials in URL are not allowed"
+
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False, "URL missing hostname"
@@ -128,10 +176,8 @@ def validate_url(url: str, allow_loopback: bool = False) -> tuple[bool, str]:
 
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        if _is_blocked_ip(ip, allow_loopback=allow_loopback):
             return False, f"Blocked IP address range: {host}"
-        if ip.is_loopback and not allow_loopback:
-            return False, f"Blocked loopback URL: {host}"
     except ValueError:
         if host == "localhost" and not allow_loopback:
             return False, "Blocked localhost URL"
@@ -141,10 +187,9 @@ def validate_url(url: str, allow_loopback: bool = False) -> tuple[bool, str]:
                 for entry in resolved:
                     addr = entry[4][0]
                     ip = ipaddress.ip_address(addr)
-                    if ip.is_link_local or addr in _METADATA_HOSTS:
+                    if addr in _METADATA_HOSTS or _is_blocked_ip(ip, allow_loopback=False):
                         return False, f"Host {host} resolves to blocked address {addr}"
             except (OSError, ValueError):
-                # Allow DNS failures to surface normally at fetch time.
                 pass
 
     return True, ""

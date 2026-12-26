@@ -176,12 +176,21 @@ def build_runtime(base_dir: Path | None = None) -> tuple[MasterOrchestrator, Ter
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="kaiser", description="Kaiser AI v3.0 Multi-Agent Termux Orchestrator")
+    parser = argparse.ArgumentParser(prog="kaiser", description="Kaiser AI v3.1 Multi-Agent Termux Orchestrator")
     parser.add_argument("--version", action="version", version=f"Kaiser AI {__version__}")
     parser.add_argument("--once", type=str, default="", help="Run a single task non-interactively and exit.")
     parser.add_argument("--health", action="store_true", help="Print system diagnostics and exit.")
+    parser.add_argument("--eval", action="store_true", help="Run 10-category offline evaluation & performance profile.")
     parser.add_argument("--safe", action="store_true", help="Force Safe Workspace Mode for this session.")
     args = parser.parse_args(argv)
+
+    if args.eval:
+        import json
+        from kaiser.eval.benchmark import run_benchmark_suite, run_performance_profile
+        rep = run_benchmark_suite()
+        prof = run_performance_profile()
+        print(json.dumps({"benchmark": rep.to_dict()["mode_summary"], "retrieval": rep.retrieval_metrics, "profile": prof}, indent=2))
+        return 0
 
     orchestrator, ui, _ = build_runtime()
     if args.safe:
@@ -281,6 +290,52 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"\n📋 Last Plan ({p.plan_id}): {p.rationale}")
                     for t in p.subtasks:
                         print(f"  • [{t.status.value.upper():<9}] {t.agent_name:<13} — {t.title}")
+                continue
+            if cmd.startswith("/task"):
+                from kaiser.core.task_manager import TaskManager
+                tm = TaskManager(orchestrator)
+                t_parts = task.split(None, 2)
+                sub_cmd = t_parts[1].lower() if len(t_parts) > 1 else "list"
+                arg = t_parts[2].strip() if len(t_parts) > 2 else ""
+                if sub_cmd == "create" and arg:
+                    created = tm.create_task(arg)
+                    print(f"{ui.GREEN}✅ Created task `{created['task_id']}` ({len(created.get('subtasks', []))} subtasks){ui.RESET}")
+                elif sub_cmd == "list":
+                    rows = tm.list_tasks(limit=15)
+                    if not rows:
+                        print("No persistent managed tasks yet. Use `/task create <goal>`.")
+                    for r in rows:
+                        pct = int(float(r["progress"]) * 100)
+                        print(f"  • [{r['status']:<9}] {r['task_id']} ({pct:>3}%) — {r['title']}")
+                elif sub_cmd in ("run", "resume") and arg:
+                    res = tm.run_task(arg, resume=(sub_cmd == "resume"))
+                    print(f"Task `{arg}` -> {res.get('status')} ({int(float(res.get('progress', 0)) * 100)}%)")
+                elif sub_cmd == "cancel" and arg:
+                    ok = tm.cancel_task(arg)
+                    print(f"Cancelled `{arg}`." if ok else f"Task `{arg}` not found.")
+                elif sub_cmd == "status" and arg:
+                    data = tm.get_task(arg)
+                    if not data:
+                        print(f"Task `{arg}` not found.")
+                    else:
+                        print(f"Task `{data['task_id']}` [{data['status']}] {int(float(data['progress']) * 100)}%: {data['title']}")
+                        for st in data.get("subtasks", []):
+                            print(f"  - [{st['status']:<9}] {st['subtask_id']} ({st['agent_name']}): {st['title']}")
+                else:
+                    print("Usage: /task <create|list|run|resume|cancel|status> [id or goal]")
+                continue
+            if cmd == "/mcp":
+                mcp_cfg = orchestrator.config.base_dir / "mcp_servers.json"
+                print(f"MCP plugins are opt-in (disabled by default for Termux efficiency).")
+                print(f"Config path: {mcp_cfg} ({'found' if mcp_cfg.is_file() else 'not configured'})")
+                continue
+            if cmd == "/eval":
+                import json
+                from kaiser.eval.benchmark import run_benchmark_suite, run_performance_profile
+                print("Running 10-category offline benchmark & profiler...")
+                rep = run_benchmark_suite()
+                prof = run_performance_profile()
+                print(json.dumps({"benchmark": rep.to_dict()["mode_summary"], "retrieval": rep.retrieval_metrics, "profile": prof}, indent=2))
                 continue
             if cmd == "/history":
                 runs = orchestrator.memory.store.list_executions(limit=12)

@@ -1,4 +1,4 @@
-"""MasterOrchestrator — hierarchical multi-agent DAG execution with concurrency, retries & cancellation."""
+"""MasterOrchestrator v3.1 — DAG failure skipping, side-effect-safe retries, review loop, and non-blocking cancel."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from kaiser.core.analyzer import RequestAnalyzer
 from kaiser.core.cancellation import CancellationToken
 from kaiser.core.events import EventBus
 from kaiser.core.planner import TaskPlanner
+from kaiser.core.review import ReviewCoordinator, ReviewFeedback
 from kaiser.core.router import AgentRouter
 from kaiser.core.synthesizer import ResponseSynthesizer
 from kaiser.core.types import (
@@ -35,7 +36,7 @@ from kaiser.tools.registry import ConfirmCallback
 
 
 class MasterOrchestrator:
-    """Coordinates analysis, planning, routing, concurrent execution, validation & synthesis."""
+    """Coordinates analysis, planning, parallel DAG execution, review, verification, and synthesis."""
 
     def __init__(
         self,
@@ -46,6 +47,7 @@ class MasterOrchestrator:
         agents: AgentRegistry | None = None,
         events: EventBus | None = None,
         confirm_callback: ConfirmCallback | None = None,
+        enable_review: bool = True,
     ) -> None:
         self.config = config
         self.events = events or EventBus()
@@ -66,12 +68,15 @@ class MasterOrchestrator:
         self.analyzer = RequestAnalyzer()
         self.planner = TaskPlanner(self.agents)
         self.router = AgentRouter(self.agents)
+        self.reviewer = ReviewCoordinator(max_revision_rounds=1)
+        self.enable_review = enable_review
         self.validator = OutputValidator(config)
         self.synthesizer = ResponseSynthesizer()
 
         self.conversation: list[dict[str, str]] = self.memory.load_session()
         self.last_plan: OrchestrationPlan | None = None
         self.last_report: ExecutionReport | None = None
+        self.last_review: ReviewFeedback | None = None
 
     def clear_history(self) -> None:
         self.conversation.clear()
@@ -87,22 +92,9 @@ class MasterOrchestrator:
         max_steps_override: int | None,
     ) -> AgentResult:
         agent = self.router.resolve(task)
-        ctx = AgentContext(
-            config=self.config,
-            llm=self.llm,
-            tools=self.tools,
-            memory=self.memory,
-            bus=self.bus,
-            events=self.events,
-            conversation=list(self.conversation),
-            dependency_outputs=dep_outputs,
-            cancel_token=cancel_token,
-            on_stream=on_stream,
-            max_steps_override=max_steps_override,
-        )
-
         attempts = max(1, task.max_retries + 1)
         last_result: AgentResult | None = None
+
         for attempt in range(attempts):
             if cancel_token.is_cancelled:
                 return AgentResult(
@@ -112,15 +104,43 @@ class MasterOrchestrator:
                     output="",
                     error=cancel_token.reason,
                 )
+            ctx = AgentContext(
+                config=self.config,
+                llm=self.llm,
+                tools=self.tools,
+                memory=self.memory,
+                bus=self.bus,
+                events=self.events,
+                conversation=list(self.conversation),
+                dependency_outputs=dep_outputs,
+                cancel_token=cancel_token,
+                on_stream=on_stream,
+                max_steps_override=max_steps_override,
+            )
             task.status = TaskStatus.RUNNING
             result = agent.run(task, ctx)
             last_result = result
             if result.ok or result.status == TaskStatus.CANCELLED:
                 task.status = result.status
                 return result
+
+            # CRITICAL SAFETY: Never auto-retry if non-idempotent side effects already executed!
+            executed_effects = result.metadata.get("side_effects") or []
+            if executed_effects:
+                self.events.log(
+                    "NO-RETRY",
+                    f"Skipping retry for `{agent.name}` to prevent duplicate side effects: {executed_effects}",
+                    level="warn",
+                )
+                result.warnings.append(
+                    f"Auto-retry skipped because side-effect tool(s) already ran: {', '.join(executed_effects)}"
+                )
+                task.status = TaskStatus.FAILED
+                return result
+
             if attempt < attempts - 1:
                 self.events.log("RETRY", f"Retrying `{agent.name}` ({attempt + 2}/{attempts})", level="warn")
-                time.sleep(0.3)
+                time.sleep(0.2)
 
         task.status = TaskStatus.FAILED
         return last_result or AgentResult(
@@ -156,15 +176,39 @@ class MasterOrchestrator:
                     )
                 break
 
+            # Skip tasks whose hard prerequisite failed/cancelled/skipped!
+            skipped_any = False
+            for tid, task in list(remaining.items()):
+                bad_deps = [
+                    d for d in task.depends_on
+                    if d in results_by_id and not results_by_id[d].ok
+                ]
+                if bad_deps and not task.metadata.get("allow_partial_deps"):
+                    del remaining[tid]
+                    task.status = TaskStatus.SKIPPED
+                    reason = f"Skipped because prerequisite(s) failed: {', '.join(bad_deps)}"
+                    self.events.log("SKIP", f"[{tid}] {reason}", level="warn")
+                    results_by_id[tid] = AgentResult(
+                        agent_name=task.agent_name,
+                        task_id=tid,
+                        status=TaskStatus.SKIPPED,
+                        output="",
+                        error=reason,
+                    )
+                    skipped_any = True
+            if skipped_any and not remaining:
+                break
+
             ready = [
                 t for t in remaining.values()
                 if all(dep in results_by_id for dep in t.depends_on)
             ]
             if not ready:
-                # Cycle safety fallback: break deadlock by running remaining sequentially.
+                if skipped_any:
+                    continue
+                # Cycle safety fallback: break deadlock gracefully.
                 ready = [next(iter(remaining.values()))]
 
-            # Single ready task runs directly (enables streaming & avoids thread overhead).
             if len(ready) == 1:
                 task = ready[0]
                 del remaining[task.id]
@@ -176,11 +220,11 @@ class MasterOrchestrator:
                     completed_outputs[task.id] = res.output
                 continue
 
-            # Independent ready subtasks execute concurrently within bounded thread pool.
             workers = min(max_workers, len(ready))
             self.events.log("PARALLEL", f"Executing {len(ready)} subtasks concurrently (workers={workers})")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                future_map = {}
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            future_map = {}
+            try:
                 for task in ready:
                     del remaining[task.id]
                     dep_out = {d: completed_outputs[d] for d in task.depends_on if d in completed_outputs}
@@ -196,6 +240,16 @@ class MasterOrchestrator:
 
                 for fut in concurrent.futures.as_completed(future_map):
                     task = future_map[fut]
+                    if cancel_token.is_cancelled:
+                        task.status = TaskStatus.CANCELLED
+                        results_by_id[task.id] = AgentResult(
+                            agent_name=task.agent_name,
+                            task_id=task.id,
+                            status=TaskStatus.CANCELLED,
+                            output="",
+                            error=cancel_token.reason,
+                        )
+                        continue
                     try:
                         res = fut.result(timeout=task.timeout_seconds)
                     except concurrent.futures.TimeoutError:
@@ -219,8 +273,63 @@ class MasterOrchestrator:
                     results_by_id[task.id] = res
                     if res.ok:
                         completed_outputs[task.id] = res.output
+            finally:
+                # Non-blocking shutdown when cancelled prevents UI freezes on Termux.
+                pool.shutdown(wait=not cancel_token.is_cancelled, cancel_futures=True)
 
         return [results_by_id[t.id] for t in plan.subtasks if t.id in results_by_id]
+
+    def _run_review_and_revision(
+        self,
+        goal: str,
+        results: list[AgentResult],
+        cancel_token: CancellationToken,
+    ) -> tuple[list[AgentResult], ReviewFeedback]:
+        """Structured Reviewer -> optional 1-round targeted Revision pass for complex tasks."""
+        feedback = self.reviewer.quick_audit(goal, results)
+        self.events.log(
+            "REVIEW",
+            f"score={feedback.score:.2f} approved={feedback.approved} issues={len(feedback.issues)}",
+            level="success" if feedback.approved else "warn",
+        )
+        if feedback.approved or not feedback.target_agent or not feedback.revision_instructions or cancel_token.is_cancelled:
+            return results, feedback
+
+        target_res = next(
+            (r for r in results if r.agent_name == feedback.target_agent and r.status == TaskStatus.SUCCEEDED),
+            None,
+        )
+        if target_res is None:
+            return results, feedback
+        # Never auto-revise tasks that already caused irreversible side effects.
+        if target_res.metadata.get("side_effects"):
+            return results, feedback
+
+        agent = self.agents.get(feedback.target_agent)
+        if agent is None:
+            return results, feedback
+
+        self.events.log("REVISE", f"Requesting 1-round fix from `{agent.name}`", level="info")
+        rev_task = SubTask(
+            id=f"{target_res.task_id}_rev",
+            title=f"Revise {agent.name} output",
+            instruction=(
+                f"Original Goal: {goal}\n\n"
+                f"Previous Output:\n{target_res.output[:2000]}\n\n"
+                f"Reviewer Feedback:\n{feedback.revision_instructions}\n\n"
+                "Provide the corrected final answer."
+            ),
+            agent_name=agent.name,
+            tier=target_res.tier,
+            max_retries=0,
+            timeout_seconds=self.config.agent_timeout_seconds,
+        )
+        rev_res = self._run_subtask_with_retry(rev_task, {}, cancel_token, None, max_steps_override=2)
+        if rev_res.ok:
+            updated = [rev_res if r is target_res else r for r in results]
+            post_feedback = self.reviewer.quick_audit(goal, updated)
+            return updated, post_feedback
+        return results, feedback
 
     def run(
         self,
@@ -230,9 +339,12 @@ class MasterOrchestrator:
         on_stream: StreamCallback | None = None,
         cancel_token: CancellationToken | None = None,
         custom_plan: OrchestrationPlan | None = None,
+        use_review: bool | None = None,
     ) -> ExecutionReport:
         t0 = time.monotonic()
-        token = cancel_token or CancellationToken(timeout_seconds=self.config.agent_timeout_seconds * (3 if marathon_mode else 2))
+        token = cancel_token or CancellationToken(
+            timeout_seconds=self.config.agent_timeout_seconds * (3 if marathon_mode else 2)
+        )
         self.bus.clear()
 
         analysis = self.analyzer.analyze(user_input, forced_tier=forced_tier)
@@ -247,20 +359,39 @@ class MasterOrchestrator:
             meta=plan.to_dict(),
         )
 
-        max_steps = self.config.marathon_max_steps if marathon_mode else (self.config.normal_max_steps if plan.complexity == TaskComplexity.MODERATE else None)
+        max_steps = (
+            self.config.marathon_max_steps
+            if marathon_mode
+            else (self.config.normal_max_steps if plan.complexity == TaskComplexity.MODERATE else None)
+        )
         use_wake = marathon_mode or analysis.tier == "heavy"
 
         with wake_lock(enabled=use_wake):
             results = self._execute_dag(plan, token, on_stream=on_stream, max_steps_override=max_steps)
 
+        should_review = (
+            use_review
+            if use_review is not None
+            else (self.enable_review and plan.complexity == TaskComplexity.COMPLEX)
+        )
+        review_feedback: ReviewFeedback | None = None
+        if should_review and not token.is_cancelled:
+            results, review_feedback = self._run_review_and_revision(user_input, results, token)
+        self.last_review = review_feedback
+
         verification_notes, conflicts = self.validator.validate(results)
+        if review_feedback and review_feedback.issues:
+            for iss in review_feedback.issues[:4]:
+                if iss not in verification_notes:
+                    verification_notes.append(f"[review] {iss}")
+
         final_reply = self.synthesizer.synthesize(
             goal=user_input,
             results=results,
             verification_notes=verification_notes,
             conflicts=conflicts,
             llm=self.llm,
-            use_llm_merge=len(results) > 1 and not token.is_cancelled,
+            use_llm_merge=len([r for r in results if r.ok]) > 1 and not token.is_cancelled,
         )
 
         all_tools = [t for r in results for t in r.tools_used]
@@ -320,7 +451,6 @@ class MasterOrchestrator:
         forced_tier: str = "auto",
         marathon_mode: bool = False,
     ) -> dict[str, Any]:
-        """Backward-compatible wrapper matching v1 KaiserAgent.run_task()."""
         return self.run(user_input, forced_tier=forced_tier, marathon_mode=marathon_mode).to_legacy_dict()
 
     def preview_plan(self, goal: str, use_llm: bool = False) -> OrchestrationPlan:

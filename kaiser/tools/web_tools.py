@@ -1,20 +1,40 @@
-"""Web intelligence tools with SSRF guards, body size caps, and DDG JSON + HTML fallback."""
+"""Web intelligence tools with per-hop SSRF redirect guards, size caps, and untrusted wrapping."""
 
 from __future__ import annotations
 
 import html
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
 
 from kaiser.config import KaiserConfig
+from kaiser.memory.sanitizer import wrap_untrusted_content
 from kaiser.tools.registry import ToolRegistry, ToolSpec
 from kaiser.tools.security import validate_url
 
 MAX_FETCH_BYTES = 512_000
 MAX_TEXT_CHARS = 6000
+MAX_REDIRECTS = 5
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates every HTTP redirect hop to prevent SSRF bypass via 301/302 redirects."""
+
+    def __init__(self, allow_loopback: bool = False) -> None:
+        super().__init__()
+        self.allow_loopback = allow_loopback
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._hops += 1
+        if self._hops > MAX_REDIRECTS:
+            raise urllib.error.HTTPError(newurl, code, "Too many redirects", headers, fp)
+        ok, reason = validate_url(newurl, allow_loopback=self.allow_loopback)
+        if not ok:
+            raise urllib.error.HTTPError(newurl, 403, f"Redirect blocked ({reason})", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _strip_html(raw: str) -> str:
@@ -23,9 +43,10 @@ def _strip_html(raw: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", cleaned)).strip()
 
 
-def _http_get_text(url: str, timeout: int = 12) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "KaiserAI-Termux/3.0"}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+def _http_get_text(url: str, timeout: int = 12, allow_loopback: bool = False) -> str:
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_loopback=allow_loopback))
+    req = urllib.request.Request(url, headers={"User-Agent": "KaiserAI-Termux/3.1"}, method="GET")
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(MAX_FETCH_BYTES)
         charset = resp.headers.get_content_charset() or "utf-8"
         return raw.decode(charset, errors="replace")
@@ -52,19 +73,22 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
             pass
 
         if snippets:
-            return "\n".join(snippets)[:3500]
+            return wrap_untrusted_content("\n".join(snippets)[:3500], source="web_search")
 
-        # Fallback: DuckDuckGo lite HTML results for broader query coverage.
         try:
             lite_q = urllib.parse.urlencode({"q": q})
             page = _http_get_text(f"https://lite.duckduckgo.com/lite/?{lite_q}", timeout=12)
-            links = re.findall(r'class="result-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', page, flags=re.IGNORECASE | re.DOTALL)
+            links = re.findall(
+                r'class="result-link"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                page,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
             for href, title_html in links[:6]:
                 title = _strip_html(title_html)
                 if title:
                     snippets.append(f"- {title} ({href})")
             if snippets:
-                return "\n".join(snippets)[:3500]
+                return wrap_untrusted_content("\n".join(snippets)[:3500], source="web_search")
         except Exception as err:
             return f"INFO: Web search unavailable ({config.mask_secrets(str(err))})."
 
@@ -76,9 +100,10 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
         if not ok:
             return f"ERROR: Unsafe URL blocked ({reason})."
         try:
-            raw = _http_get_text(target, timeout=12)
+            raw = _http_get_text(target, timeout=12, allow_loopback=False)
             text = _strip_html(raw)
-            return text[:MAX_TEXT_CHARS] or "(No readable text found on page)"
+            body = text[:MAX_TEXT_CHARS] or "(No readable text found on page)"
+            return wrap_untrusted_content(body, source=f"web_fetch:{target[:40]}")
         except Exception as err:
             return f"ERROR: Web fetch failed: {config.mask_secrets(str(err))}"
 
@@ -90,23 +115,25 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
         verb = (method or "GET").strip().upper()
         if verb not in ("GET", "HEAD", "POST"):
             return "ERROR: Only GET, HEAD, and POST methods are supported."
-        req_headers = {"User-Agent": "KaiserAI-Termux/3.0"}
+        req_headers = {"User-Agent": "KaiserAI-Termux/3.1"}
         if isinstance(headers, dict):
             req_headers.update({str(k): str(v) for k, v in headers.items()})
         data_bytes = body.encode("utf-8") if (body and verb == "POST") else None
+        opener = urllib.request.build_opener(_SafeRedirectHandler(allow_loopback=True))
         req = urllib.request.Request(target, data=data_bytes, headers=req_headers, method=verb)
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with opener.open(req, timeout=12) as resp:
                 status = int(getattr(resp, "status", 200))
                 raw = resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace") if verb != "HEAD" else ""
-                return config.mask_secrets(f"STATUS: {status}\nBODY:\n{raw[:4000]}")
+                payload = config.mask_secrets(f"STATUS: {status}\nBODY:\n{raw[:4000]}")
+                return wrap_untrusted_content(payload, source="http_request")
         except Exception as err:
             return f"ERROR: HTTP request failed: {config.mask_secrets(str(err))}"
 
     registry.register(
         ToolSpec(
             name="web_search",
-            description="Search the web via DuckDuckGo (JSON API with lite HTML fallback).",
+            description="Search the web via DuckDuckGo (JSON API with lite HTML fallback; untrusted output wrapped).",
             handler=web_search,
             input_schema={
                 "type": "object",
@@ -115,13 +142,14 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
             },
             permission="network",
             timeout_seconds=20,
+            untrusted_output=True,
             category="web",
         )
     )
     registry.register(
         ToolSpec(
             name="web_fetch",
-            description="Fetch and extract readable text from an external http/https URL (SSRF-safe).",
+            description="Fetch and extract readable text from an external http/https URL (redirect-safe SSRF guard).",
             handler=web_fetch,
             input_schema={
                 "type": "object",
@@ -130,13 +158,14 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
             },
             permission="network",
             timeout_seconds=20,
+            untrusted_output=True,
             category="web",
         )
     )
     registry.register(
         ToolSpec(
             name="http_request",
-            description="Perform an HTTP GET, HEAD, or POST request (API & local server verification).",
+            description="Perform an HTTP GET, HEAD, or POST request (redirect-safe, allows loopback for local server checks).",
             handler=http_request,
             input_schema={
                 "type": "object",
@@ -150,6 +179,7 @@ def register_web_tools(registry: ToolRegistry, config: KaiserConfig) -> None:
             },
             permission="network",
             timeout_seconds=20,
+            untrusted_output=True,
             category="web",
         )
     )

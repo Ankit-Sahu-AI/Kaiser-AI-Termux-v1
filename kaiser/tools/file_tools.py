@@ -7,9 +7,25 @@ from pathlib import Path
 
 from kaiser.config import KaiserConfig
 from kaiser.tools.registry import ConfirmCallback, ToolRegistry, ToolSpec
-from kaiser.tools.security import is_critical_file, resolve_safe_path
+from kaiser.tools.security import GLOBAL_FILE_LOCKS, is_critical_file, resolve_safe_path
 
 MAX_READ_CHARS = 12000
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    import threading
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(target)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def register_file_tools(
@@ -22,8 +38,9 @@ def register_file_tools(
             target = resolve_safe_path(config, path, for_write=False)
             if not target.is_file():
                 return f"ERROR: File not found: {target}"
-            with target.open("r", encoding="utf-8", errors="replace") as f:
-                chunk = f.read(MAX_READ_CHARS + 1)
+            with GLOBAL_FILE_LOCKS.lock_for(target):
+                with target.open("r", encoding="utf-8", errors="replace") as f:
+                    chunk = f.read(MAX_READ_CHARS + 1)
             if not chunk:
                 return "(File is empty)"
             if len(chunk) > MAX_READ_CHARS:
@@ -40,9 +57,9 @@ def register_file_tools(
             if is_critical_file(target) and config.confirm_destructive_tools:
                 if confirm is None or not confirm(f"[SAFETY] Overwrite sensitive file `{target}`? (y/N): "):
                     return f"CANCELLED: Confirmation required to write `{target.name}`."
-            target.parent.mkdir(parents=True, exist_ok=True)
             text = str(content)
-            target.write_text(text, encoding="utf-8")
+            with GLOBAL_FILE_LOCKS.lock_for(target):
+                _atomic_write_text(target, text)
             return f"SUCCESS: Wrote {len(text)} chars -> {target}"
         except Exception as err:
             return f"ERROR: {err}"
@@ -57,11 +74,12 @@ def register_file_tools(
             if is_critical_file(target) and config.confirm_destructive_tools:
                 if confirm is None or not confirm(f"[SAFETY] Edit sensitive file `{target}`? (y/N): "):
                     return f"CANCELLED: Confirmation required to edit `{target.name}`."
-            content = target.read_text(encoding="utf-8", errors="replace")
-            if old_text not in content:
-                return f"ERROR: Exact 'old_text' snippet not found in '{target}'."
-            updated = content.replace(old_text, str(new_text), 1)
-            target.write_text(updated, encoding="utf-8")
+            with GLOBAL_FILE_LOCKS.lock_for(target):
+                content = target.read_text(encoding="utf-8", errors="replace")
+                if old_text not in content:
+                    return f"ERROR: Exact 'old_text' snippet not found in '{target}'."
+                updated = content.replace(old_text, str(new_text), 1)
+                _atomic_write_text(target, updated)
             return f"SUCCESS: Updated file -> {target}"
         except Exception as err:
             return f"ERROR: {err}"
@@ -73,7 +91,8 @@ def register_file_tools(
                 return f"ERROR: Path not found: {target}"
             if target.is_dir():
                 return f"ERROR: Refusing to delete directory `{target}` via delete_file."
-            target.unlink()
+            with GLOBAL_FILE_LOCKS.lock_for(target):
+                target.unlink()
             return f"SUCCESS: Deleted file -> {target}"
         except Exception as err:
             return f"ERROR: {err}"

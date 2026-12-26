@@ -215,9 +215,9 @@ def test_cli_health_module_and_legacy_entry() -> None:
     root = Path(__file__).resolve().parent.parent
     r1 = subprocess.run([sys.executable, "-m", "kaiser", "--health"], cwd=str(root), capture_output=True, text=True, timeout=15)
     assert r1.returncode == 0
-    assert "Kaiser AI v3.0.0 System Diagnostics" in r1.stdout
+    assert "Kaiser AI v3.1.0 System Diagnostics" in r1.stdout
     assert "10 specialists" in r1.stdout
 
     r2 = subprocess.run([sys.executable, "main.py", "--health"], cwd=str(root / "agent"), capture_output=True, text=True, timeout=15)
     assert r2.returncode == 0
-    assert "Kaiser AI v3.0.0 System Diagnostics" in r2.stdout
+    assert "Kaiser AI v3.1.0 System Diagnostics" in r2.stdout

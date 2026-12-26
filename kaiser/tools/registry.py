@@ -1,4 +1,4 @@
-"""Modular ToolSpec and ToolRegistry with schema validation, permissions, timeouts, and logging."""
+"""Modular ToolSpec and ToolRegistry with schema validation, permissions, untrusted wrapping & side-effect flags."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from kaiser.core.events import EventBus
+from kaiser.memory.sanitizer import wrap_untrusted_content
 
 
 @dataclass
@@ -17,6 +18,8 @@ class ToolResult:
     output: str
     elapsed_seconds: float = 0.0
     error: str = ""
+    side_effect: bool = False
+    untrusted: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
     def __str__(self) -> str:
@@ -30,9 +33,11 @@ class ToolSpec:
     handler: Callable[..., str]
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] = field(default_factory=lambda: {"type": "string"})
-    permission: str = "read"  # "read" | "write" | "exec" | "network" | "device" | "memory"
+    permission: str = "read"  # "read" | "write" | "exec" | "network" | "device" | "memory" | "mcp_external"
     timeout_seconds: int = 30
     requires_confirmation: bool = False
+    side_effect: bool = False
+    untrusted_output: bool = False
     category: str = "general"
 
     def to_openai_schema(self) -> dict[str, Any]:
@@ -75,6 +80,12 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools.keys())
 
+    def is_side_effect_tool(self, name: str) -> bool:
+        spec = self._tools.get(name)
+        if spec is None:
+            return False
+        return spec.side_effect or spec.permission in ("write", "exec", "device", "memory", "mcp_external")
+
     def list_specs(self, allowed: list[str] | set[str] | None = None) -> list[ToolSpec]:
         if allowed is None:
             return [self._tools[k] for k in sorted(self._tools)]
@@ -114,7 +125,6 @@ class ToolRegistry:
         cleaned: dict[str, Any] = {}
         for key, val in arguments.items():
             if props and key not in props:
-                # Ignore stray hallucinated keys gently instead of crashing.
                 continue
             schema = props.get(key) or {}
             expected_type = schema.get("type")
@@ -124,6 +134,11 @@ class ToolRegistry:
                 val = val.strip().lower() in ("true", "1", "yes")
             elif expected_type == "string" and val is not None and not isinstance(val, str):
                 val = str(val)
+            elif expected_type == "number" and isinstance(val, str):
+                try:
+                    val = float(val)
+                except ValueError:
+                    return {}, f"ERROR: Argument '{key}' must be a number."
             enum_vals = schema.get("enum")
             if enum_vals and val not in enum_vals:
                 return {}, f"ERROR: Invalid value '{val}' for '{key}'. Allowed: {enum_vals}"
@@ -169,12 +184,18 @@ class ToolRegistry:
             output = self._masker(str(raw_out))
             elapsed = time.monotonic() - t0
             ok = not output.startswith(("ERROR:", "CANCELLED:"))
+            wrapped = False
+            if ok and spec.untrusted_output and "<untrusted_tool_output" not in output:
+                output = wrap_untrusted_content(output, source=spec.name)
+                wrapped = True
             return ToolResult(
                 tool_name=name,
                 ok=ok,
                 output=output,
                 elapsed_seconds=elapsed,
                 error="" if ok else output[:200],
+                side_effect=(ok and self.is_side_effect_tool(name)),
+                untrusted=wrapped or spec.untrusted_output,
             )
         except concurrent.futures.TimeoutError:
             msg = f"ERROR: Tool '{name}' timed out after {timeout}s."
