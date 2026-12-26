@@ -1,5 +1,6 @@
-# Kaiser AI v1 - Python Dependencies
-# Install with: pip install -r requirements.txt
+# Kaiser AI v3.0 - Optional Python Dependencies
+# Core runs on pure Python 3.10+ stdlib with ZERO mandatory packages (ideal for Termux!).
+# Install these optionally for OpenAI SDK ergonomics and requests pooling:
 
 openai>=1.30.0
 requests>=2.31.0

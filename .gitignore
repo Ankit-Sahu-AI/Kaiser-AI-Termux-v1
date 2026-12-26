@@ -1,0 +1,47 @@
+# Secrets & Environment
+.env
+agent/.env
+*.key
+*.pem
+
+# Kaiser runtime data & caches
+agent/workspace/
+workspace/
+agent/logs/
+logs/
+agent/cache.json
+cache.json
+agent/usage.json
+usage.json
+agent/session.json
+session.json
+agent/discovered_models.json
+discovered_models.json
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

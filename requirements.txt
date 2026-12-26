@@ -1,0 +1,7 @@
+# Kaiser AI v3.0 — Optional Enhanced Dependencies
+# Kaiser runs on pure Python 3.10+ stdlib with ZERO required packages (ideal for Termux!).
+# Install these optional packages for OpenAI SDK ergonomics, connection pooling, and .env helpers:
+
+openai>=1.30.0
+requests>=2.31.0
+python-dotenv>=1.0.0
